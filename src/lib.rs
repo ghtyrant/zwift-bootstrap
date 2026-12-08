@@ -79,6 +79,28 @@ const LAUNCHER_STUB: (&str, &[u8]) =
 /// The environment variable that tells the BleWin10Lib shim where `ble::serve` listens.
 pub const BLE_SOCKET_ENV: &str = "ZWIFT_BLE_SOCKET";
 
+/// The TCP port on 127.0.0.1 where `ble::serve` also listens, for a Wine without AF_UNIX
+/// sockets.
+pub const BLE_TCP_ENV: &str = "ZWIFT_BLE_TCP";
+
+/// The token that a TCP client of `ble::serve` sends first, so that only the game can use
+/// the port.
+pub const BLE_TOKEN_ENV: &str = "ZWIFT_BLE_TOKEN";
+
+/// Where the BleWin10Lib shim in the game finds `ble::serve`.
+pub struct BleEndpoint {
+    /// The AF_UNIX socket. The shim tries it first.
+    pub socket: PathBuf,
+    /// The TCP fallback: the shim uses it when Wine refuses AF_UNIX sockets.
+    pub tcp: Option<BleTcp>,
+}
+
+/// A TCP port on 127.0.0.1 and the token that a client sends in its first line.
+pub struct BleTcp {
+    pub port: u16,
+    pub token: String,
+}
+
 /// The launcher stub appends the value of this variable unchanged as `--token=` and removes
 /// the variable before it starts the game.
 pub const TOKEN_ENV: &str = "ZWIFT_BOOTSTRAP_TOKEN";
@@ -284,8 +306,8 @@ impl Bootstrapper {
     /// Replace this process with
     /// `$WINE .zwift-bootstrap/ZwiftLauncher.exe ZwiftApp.exe --launcher_version=1.2.0 EXTRA...`,
     /// working dir = install dir. The stub starts the game as its child. Prefers
-    /// `ZwiftAppDev.exe` when present. `ble_socket`: where `ble::serve` listens, passed to
-    /// the game in `BLE_SOCKET_ENV`.
+    /// `ZwiftAppDev.exe` when present. `ble`: where `ble::serve` listens, passed to the game
+    /// in `BLE_SOCKET_ENV`, and with a TCP fallback in `BLE_TCP_ENV` and `BLE_TOKEN_ENV`.
     ///
     /// An invalid install opens no login window. Reports `Event::Login`, `Event::Graphics`
     /// and `Event::Video`. For video routes it switches off Video Screenshots in the settings
@@ -297,7 +319,7 @@ impl Bootstrapper {
     pub fn launch(
         &self,
         wine: &Wine,
-        ble_socket: Option<&Path>,
+        ble: Option<&BleEndpoint>,
         login: &Login,
         extra: &[OsString],
         on_event: &mut dyn FnMut(Event),
@@ -330,8 +352,12 @@ impl Bootstrapper {
             Some(token) => command.env(TOKEN_ENV, token.as_json()),
             None => command.env_remove(TOKEN_ENV),
         };
-        if let Some(socket) = ble_socket {
-            command.env(BLE_SOCKET_ENV, socket);
+        if let Some(ble) = ble {
+            command.env(BLE_SOCKET_ENV, &ble.socket);
+            match &ble.tcp {
+                Some(tcp) => command.env(BLE_TCP_ENV, tcp.port.to_string()).env(BLE_TOKEN_ENV, &tcp.token),
+                None => command.env_remove(BLE_TCP_ENV).env_remove(BLE_TOKEN_ENV),
+            };
         }
         let error = command
             .arg(stub)

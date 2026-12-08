@@ -5,7 +5,14 @@
  * over an AF_UNIX socket to a Linux helper that talks to BlueZ. The helper answers with
  * event lines, and one reader thread turns them into the game's callbacks.
  *
- * The socket path is in ZWIFT_BLE_SOCKET (a Linux path).
+ * The socket path is in ZWIFT_BLE_SOCKET (a Linux path). Some Wine builds refuse AF_UNIX
+ * sockets (WSAEAFNOSUPPORT). Then the DLL connects to TCP port ZWIFT_BLE_TCP on 127.0.0.1
+ * instead, and sends "hello TOKEN" with the token in ZWIFT_BLE_TOKEN as its first line.
+ *
+ * With ZWIFT_BLE_DEBUG set (and not "0"), the DLL appends what the game calls and what
+ * the helper sends to zwift-bootstrap-ble-dll.log next to the socket, or in the current
+ * directory without a socket. The file, not stderr: the game is a GUI process that the
+ * launcher stub starts without inherited handles.
  *
  * Protocol: UTF-8 lines, fields separated by tabs, binary data as lowercase hex.
  * Addresses are the 48-bit Bluetooth address as a decimal integer.
@@ -30,6 +37,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #if __has_include(<afunix.h>)
 #include <afunix.h>
 #else
@@ -129,17 +137,69 @@ static CRITICAL_SECTION send_lock;
 static SOCKET helper = INVALID_SOCKET;
 static volatile LONG shut_down;
 
+/* --- Debug log (ZWIFT_BLE_DEBUG) ---------------------------------------------------- */
+
+static CRITICAL_SECTION debug_lock;
+static FILE *debug_file;
+
+static void debug(const char *fmt, ...)
+{
+    if (!debug_file) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    va_list ap;
+    va_start(ap, fmt);
+    EnterCriticalSection(&debug_lock);
+    fprintf(debug_file, "%02u:%02u:%02u.%03u [%lu] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+            (unsigned long)GetCurrentThreadId());
+    vfprintf(debug_file, fmt, ap);
+    fputc('\n', debug_file);
+    fflush(debug_file);
+    LeaveCriticalSection(&debug_lock);
+    va_end(ap);
+}
+
+static void debug_open(HINSTANCE dll)
+{
+    const char *on = getenv("ZWIFT_BLE_DEBUG");
+    if (!on || !*on || !strcmp(on, "0")) return;
+    char path[MAX_PATH] = "zwift-bootstrap-ble-dll.log";
+    const char *socket_path = getenv("ZWIFT_BLE_SOCKET");
+    const char *slash = socket_path ? strrchr(socket_path, '/') : NULL;
+    if (slash && snprintf(path, sizeof path, "Z:%.*s/zwift-bootstrap-ble-dll.log", (int)(slash - socket_path), socket_path) < (int)sizeof path) {
+        for (char *p = path; *p; p++) if (*p == '/') *p = '\\';
+    } else {
+        strcpy(path, "zwift-bootstrap-ble-dll.log");
+    }
+    debug_file = fopen(path, "a");
+    char module[MAX_PATH] = "?";
+    GetModuleFileNameA(dll, module, sizeof module);
+    debug("---- %s loaded in process %lu, ZWIFT_BLE_SOCKET=%s", module, (unsigned long)GetCurrentProcessId(),
+          socket_path ? socket_path : "(not set)");
+}
+
+/* An address seen in an adv event before, so the debug log has one line per device. */
+static bool debug_first_adv(uint64_t addr)
+{
+    static uint64_t seen[MAX_DEVICES];
+    static size_t count;
+    for (size_t i = 0; i < count; i++) if (seen[i] == addr) return false;
+    if (count < MAX_DEVICES) seen[count++] = addr;
+    return true;
+}
+
 /* Formats the line here and hands the game a format string without arguments: a MinGW
  * va_list passed on to the game's log function did not read its arguments correctly. */
 static void log_msg(const char *fmt, ...)
 {
     BLELogFn fn = on_log;
-    if (!fn) return;
     char text[512], line[1024];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
+    debug("game log%s: %s", fn ? "" : " (not passed on, the game set no log function)", text);
+    if (!fn) return;
     size_t n = snprintf(line, sizeof line, "[BLEWinLib] ");
     for (const char *p = text; *p && n < sizeof line - 3; p++) {
         if (*p == '%') line[n++] = '%';
@@ -240,12 +300,21 @@ static void send_line(const char *fmt, ...)
     }
     line[n++] = '\n';
     EnterCriticalSection(&send_lock);
-    for (int done = 0; helper != INVALID_SOCKET && done < n;) {
+    bool have_helper = helper != INVALID_SOCKET;
+    int done = 0, error = 0;
+    while (helper != INVALID_SOCKET && done < n) {
         int sent = send(helper, line + done, n - done, 0);
-        if (sent <= 0) break;
+        if (sent <= 0) { error = WSAGetLastError(); break; }
         done += sent;
     }
     LeaveCriticalSection(&send_lock);
+    if (debug_file && strncmp(line, "write\t", 6)) {
+        line[n - 1] = 0;
+        for (char *p = line; *p; p++) if (*p == '\t') *p = ' ';
+        if (!have_helper) debug("request dropped, no helper connection: %s", line);
+        else if (done < n) debug("request failed (WSA error %d): %s", error, line);
+        else debug("request: %s", line);
+    }
 }
 
 static void hex_encode(char *out, const uint8_t *data, size_t n)
@@ -362,6 +431,9 @@ static void event_advertisement(char **f)
         used++;
     }
     adv.sections.end = adv.sections.cap_end = sec + used;
+    if (debug_file && debug_first_adv(strtoull(addr, NULL, 10)))
+        debug("first adv of %s %s: services %s, %lu sections, discovery callback %s, response callback %s", addr,
+              name, f[4], (unsigned long)used, on_discovery ? "set" : "NOT SET", on_response ? "set" : "NOT SET");
     if (used && on_discovery) on_discovery(&adv);
     for (size_t i = 0; i < used; i++) free(sec[i].data.begin);
     free(sec);
@@ -460,6 +532,13 @@ static void report_radio(bool on)
 
 static void handle_line(char *line)
 {
+    if (debug_file && strncmp(line, "notify\t", 7) && strncmp(line, "adv\t", 4)) {
+        char shown[512];
+        size_t n = 0;
+        for (; line[n] && n < sizeof shown - 1; n++) shown[n] = line[n] == '\t' ? ' ' : line[n];
+        shown[n] = 0;
+        debug("event: %s", shown);
+    }
     char *f[8];
     size_t n = split(line, f, 8);
     if (shut_down) return;
@@ -472,6 +551,9 @@ static void handle_line(char *line)
     else log_msg("Unknown helper event: %s", f[0]);
 }
 
+/* Set when Wine refuses AF_UNIX sockets: from then on, only the TCP fallback. */
+static bool no_af_unix;
+
 static SOCKET connect_helper(const char *path)
 {
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -479,10 +561,53 @@ static SOCKET connect_helper(const char *path)
     if (snprintf(addr.sun_path, sizeof addr.sun_path, "Z:%s", path) >= (int)sizeof addr.sun_path) return INVALID_SOCKET;
     for (char *p = addr.sun_path; *p; p++) if (*p == '/') *p = '\\';
     SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) {
+        int error = WSAGetLastError();
+        debug("socket(AF_UNIX): WSA error %d", error);
+        if (error == WSAEAFNOSUPPORT) {
+            no_af_unix = true;
+            log_msg("This Wine has no AF_UNIX sockets");
+        }
+    }
     if (s != INVALID_SOCKET && connect(s, (struct sockaddr *)&addr, sizeof addr)) {
+        debug("connect %s: WSA error %d", addr.sun_path, WSAGetLastError());
         closesocket(s);
         s = INVALID_SOCKET;
     }
+    return s;
+}
+
+/* The TCP fallback: port and token from launch. The token goes first, before any request. */
+static SOCKET connect_tcp(const char *port, const char *token)
+{
+    struct sockaddr_in addr = { .sin_family = AF_INET };
+    addr.sin_port = htons((u_short)atoi(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        debug("socket(AF_INET): WSA error %d", WSAGetLastError());
+        return INVALID_SOCKET;
+    }
+    if (connect(s, (struct sockaddr *)&addr, sizeof addr)) {
+        debug("connect 127.0.0.1:%s: WSA error %d", port, WSAGetLastError());
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    /* Request lines are small and each one should go at once. */
+    BOOL on = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on);
+    char hello[256];
+    int n = snprintf(hello, sizeof hello, "hello\t%s\n", token);
+    for (int done = 0; n > 0 && n < (int)sizeof hello && done < n;) {
+        int sent = send(s, hello + done, n - done, 0);
+        if (sent <= 0) {
+            debug("send hello: WSA error %d", WSAGetLastError());
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+        done += sent;
+    }
+    debug("connected on TCP port %s", port);
     return s;
 }
 
@@ -490,19 +615,34 @@ static DWORD WINAPI reader(void *unused)
 {
     (void)unused;
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    int started = WSAStartup(MAKEWORD(2, 2), &wsa);
+    debug("reader thread started, WSAStartup %d", started);
     const char *path = getenv("ZWIFT_BLE_SOCKET");
+    const char *port = getenv("ZWIFT_BLE_TCP"), *token = getenv("ZWIFT_BLE_TOKEN");
+    bool have_tcp = port && *port && token && *token;
     if (!path || !*path) {
         log_msg("ZWIFT_BLE_SOCKET is not set, so Bluetooth LE is off");
         report_radio(false);
         return 0;
     }
-    bool down_reported = false;
+    bool down_reported = false, tcp_reported = false;
     while (!shut_down) {
-        SOCKET s = connect_helper(path);
+        SOCKET s = no_af_unix ? INVALID_SOCKET : connect_helper(path);
+        if (s == INVALID_SOCKET && no_af_unix && have_tcp) {
+            if (!tcp_reported) {
+                log_msg("Using the TCP port %s on 127.0.0.1 for the Bluetooth helper", port);
+                tcp_reported = true;
+            }
+            s = connect_tcp(port, token);
+        }
         if (s == INVALID_SOCKET) {
             if (!down_reported) {
-                log_msg("Cannot connect to the Bluetooth helper at %s", path);
+                if (no_af_unix && !have_tcp)
+                    log_msg("ZWIFT_BLE_TCP or ZWIFT_BLE_TOKEN is not set, so Bluetooth LE is off");
+                else if (no_af_unix)
+                    log_msg("Cannot connect to the Bluetooth helper at 127.0.0.1:%s", port);
+                else
+                    log_msg("Cannot connect to the Bluetooth helper at %s", path);
                 report_radio(false);
                 down_reported = true;
             }
@@ -523,7 +663,10 @@ static DWORD WINAPI reader(void *unused)
         size_t have = 0;
         for (;;) {
             int got = recv(s, buf + have, (int)(sizeof buf - 1 - have), 0);
-            if (got <= 0) break;
+            if (got <= 0) {
+                debug("recv from the helper: %d, WSA error %d", got, got < 0 ? WSAGetLastError() : 0);
+                break;
+            }
             have += got;
             buf[have] = 0;
             char *start = buf, *nl;
@@ -553,6 +696,7 @@ static DWORD WINAPI reader(void *unused)
 EXPORT void BLEInitBLEFlags(void)
 {
     static LONG started;
+    debug("BLEInitBLEFlags");
     if (InterlockedExchange(&started, 1)) return;
     HANDLE t = CreateThread(NULL, 0, reader, NULL, 0, NULL);
     if (t) CloseHandle(t);
@@ -585,11 +729,13 @@ EXPORT void BLEStartScanning(const msvc_vector *services)
         free(old[i].uuid);
     }
     free(old);
+    debug("BLEStartScanning: %lu services", (unsigned long)count);
     send_scan_request();
 }
 
 EXPORT void BLEStopScanning(void)
 {
+    debug("BLEStopScanning");
     EnterCriticalSection(&state_lock);
     scanning = false;
     LeaveCriticalSection(&state_lock);
@@ -598,17 +744,20 @@ EXPORT void BLEStopScanning(void)
 
 EXPORT void BLEPurgeDeviceList(void)
 {
+    debug("BLEPurgeDeviceList");
     send_line("purge");
 }
 
 EXPORT bool BLEPairToDevice(uint64_t address)
 {
+    debug("BLEPairToDevice %llu", (unsigned long long)address);
     send_line("pair\t%llu", (unsigned long long)address);
     return true;
 }
 
 EXPORT bool BLEUnpairFromDevice(uint64_t address)
 {
+    debug("BLEUnpairFromDevice %llu", (unsigned long long)address);
     bool was_connected = is_connected(address);
     send_line("unpair\t%llu", (unsigned long long)address);
     return was_connected;
@@ -629,27 +778,32 @@ EXPORT bool BLEWriteToDevice(uint64_t address, const msvc_string *uuid, const ms
 
 EXPORT void BLERequestBondState(uint64_t address)
 {
+    debug("BLERequestBondState %llu", (unsigned long long)address);
     if (on_bond) on_bond(address, false);
 }
 
 EXPORT void BLEShutdown(void)
 {
+    debug("BLEShutdown");
     InterlockedExchange(&shut_down, 1);
     EnterCriticalSection(&send_lock);
     if (helper != INVALID_SOCKET) shutdown(helper, SD_BOTH);
     LeaveCriticalSection(&send_lock);
 }
 
-EXPORT void BLESetAssertFunc(void *fn) { (void)fn; }
-EXPORT void BLESetBLEErrorFunc(BLEErrorFn fn) { on_error = fn; }
-EXPORT void BLESetBondStateFunc(BLEBondStateFn fn) { on_bond = fn; }
-EXPORT void BLESetConnectionStatusCBFunc(BLEMessageFn fn) { on_connection = fn; }
-EXPORT void BLESetEnableBLEIsAvailableFunc(BLEBoolFn fn) { on_available = fn; }
-EXPORT void BLESetEnableSupportsBLEFunc(BLEBoolFn fn) { on_supports = fn; }
-EXPORT void BLESetLogFunc(BLELogFn fn) { on_log = fn; }
-EXPORT void BLESetOnPairCB(BLEMessageFn fn) { on_pair = fn; }
-EXPORT void BLESetPeripheralDiscoveryFunc(BLEAdvertisementFn fn) { on_discovery = fn; }
-EXPORT void BLESetProcessBLEResponse(BLEMessageFn fn) { on_response = fn; }
+#define SETTER(name, type, target) \
+    EXPORT void name(type fn) { debug(#name "(%s)", fn ? "set" : "NULL"); target = fn; }
+
+EXPORT void BLESetAssertFunc(void *fn) { debug("BLESetAssertFunc(%s)", fn ? "set" : "NULL"); }
+SETTER(BLESetBLEErrorFunc, BLEErrorFn, on_error)
+SETTER(BLESetBondStateFunc, BLEBondStateFn, on_bond)
+SETTER(BLESetConnectionStatusCBFunc, BLEMessageFn, on_connection)
+SETTER(BLESetEnableBLEIsAvailableFunc, BLEBoolFn, on_available)
+SETTER(BLESetEnableSupportsBLEFunc, BLEBoolFn, on_supports)
+SETTER(BLESetLogFunc, BLELogFn, on_log)
+SETTER(BLESetOnPairCB, BLEMessageFn, on_pair)
+SETTER(BLESetPeripheralDiscoveryFunc, BLEAdvertisementFn, on_discovery)
+SETTER(BLESetProcessBLEResponse, BLEMessageFn, on_response)
 
 BOOL WINAPI DllMain(HINSTANCE dll, DWORD reason, void *reserved)
 {
@@ -658,6 +812,8 @@ BOOL WINAPI DllMain(HINSTANCE dll, DWORD reason, void *reserved)
         DisableThreadLibraryCalls(dll);
         InitializeCriticalSection(&state_lock);
         InitializeCriticalSection(&send_lock);
+        InitializeCriticalSection(&debug_lock);
+        debug_open(dll);
     }
     return TRUE;
 }

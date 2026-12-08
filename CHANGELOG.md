@@ -4,6 +4,19 @@ All notable changes to zwift-bootstrap are in this file. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Bluetooth LE sensors work in a Wine without AF_UNIX sockets, for example Wine 11.23 on Arch Linux. In such a Wine, the DLL in the game could not open the socket of the helper (Windows socket error 10047), so the pairing screen of the game found no device. Now the helper also listens on a TCP port on 127.0.0.1, and the DLL uses it when Wine refuses AF_UNIX sockets. `launch` selects the port and a random token at each start, and gives both to the game in `ZWIFT_BLE_TCP` and `ZWIFT_BLE_TOKEN`. The DLL must send the token first, so other users of the computer cannot use the port. See the README, "Bluetooth LE sensors".
+
+### Added
+
+- `ZWIFT_BLE_DEBUG=1` switches on a debug log of Bluetooth LE. The helper writes `ble-bridge: debug` lines on the stderr of `launch`. For each device that BlueZ reports, the helper writes if it sent the device to the game or why not. The DLL in the game writes `$XDG_RUNTIME_DIR/zwift-bootstrap-ble-dll.log`. See the README, "Debug log".
+- `zwift-bootstrap-ble` takes `--tcp-fd`, a TCP listener that it inherits from `launch`, and reads the token from `ZWIFT_BLE_TOKEN`.
+
+### Changed
+
+- Library: `ble::serve` takes an `ble::Options` with the adapter, the debug switch and an optional `ble::TcpFallback`, in place of the adapter. `Bootstrapper::launch` takes an optional `BleEndpoint`, in place of the socket path.
+
 ## [0.7.1] - 2026-12-07
 
 ### Changed

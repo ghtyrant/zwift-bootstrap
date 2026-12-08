@@ -217,6 +217,21 @@ fn launch_without_the_ble_helper_next_to_the_binary_starts_the_game_without_blue
     assert!(stderr(&output).contains(&format!("cannot start {}", helper.display())), "{}", stderr(&output));
 }
 
+#[test]
+fn launch_gives_the_game_the_tcp_fallback_of_the_ble_helper() {
+    let script: &[u8] = b"printf '%s %s\\n' \"$ZWIFT_BLE_TCP\" \"$ZWIFT_BLE_TOKEN\"\n";
+    let cdn = FakeCdn::start(Release { version: "1.0.1", files: &[("ZwiftApp.exe", script)] });
+    let dirs = binary_dirs();
+    binary(&dirs, &["install", "--base-url", &cdn.base_url]).output().unwrap();
+    let output = binary(&dirs, &["launch"]).env("WINE", fake_wine(&dirs)).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let out = stdout(&output);
+    let line = out.lines().last().unwrap_or_default();
+    let (port, token) = line.split_once(' ').unwrap_or_default();
+    assert!(port.parse::<u16>().is_ok_and(|port| port > 0), "port {port:?}");
+    assert!(token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()), "token {token:?}");
+}
+
 fn ble_helper(socket: &Path, parent: u32) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zwift-bootstrap-ble"));
     command.arg(socket).arg(format!("--parent={parent}")).stdin(Stdio::null()).stdout(Stdio::null());
@@ -263,6 +278,59 @@ fn ble_helper_says_where_it_listens_and_prefixes_its_errors() {
     assert_eq!(busy.status.code(), Some(2), "{busy:?}");
     let busy_stderr = stderr(&busy);
     assert!(busy_stderr.ends_with(&format!("ble-bridge: another bridge serves {}\n", socket.display())), "{busy_stderr}");
+}
+
+/// The game reaches the helper on the TCP fallback with the token, and a client without the
+/// token gets nothing. Without a Bluetooth adapter (CI) the first line is a `log` event, with
+/// one a `radio` event.
+#[test]
+fn ble_helper_serves_the_tcp_fallback_only_with_the_token() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let socket = dir.path().join("ble.sock");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fd = listener.as_raw_fd();
+    let token = "0123456789abcdef0123456789abcdef";
+    let mut command = ble_helper(&socket, std::process::id());
+    command.arg(format!("--tcp-fd={fd}")).env(zwift_bootstrap::BLE_TOKEN_ENV, token).stderr(Stdio::piped());
+    // SAFETY: fcntl is async-signal-safe and the closure touches nothing else.
+    unsafe {
+        command.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let mut helper = command.spawn().unwrap();
+    drop(listener);
+    let lines = BufReader::new(helper.stderr.take().unwrap()).lines();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || lines.map_while(Result::ok).for_each(|line| drop(tx.send(line))));
+    let listening = format!("ble-bridge: listening on 127.0.0.1:{port} for a Wine without AF_UNIX sockets");
+    let ready = rx.iter().take_while(|line| *line != listening).count();
+
+    let mut stranger = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stranger.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stranger.write_all(b"hello\twrong\nscan\t1826=\n").unwrap();
+    let mut got = Vec::new();
+    let read = stranger.read_to_end(&mut got);
+
+    let mut game = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    game.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    game.write_all(format!("hello\t{token}\n").as_bytes()).unwrap();
+    let mut first = String::new();
+    let answered = BufReader::new(&game).read_line(&mut first);
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+
+    assert!(ready < 100, "the helper never said it listens on TCP");
+    assert!(read.is_ok() && got.is_empty(), "a client without the token got {got:?} ({read:?})");
+    assert!(answered.is_ok(), "{answered:?}");
+    assert!(first.starts_with("log\t") || first.starts_with("radio\t"), "{first:?}");
 }
 
 #[test]

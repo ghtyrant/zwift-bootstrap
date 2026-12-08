@@ -15,12 +15,31 @@ struct Cli {
     /// The bridge ends when this process is no longer its parent.
     #[arg(long)]
     parent: u32,
+    /// An inherited TCP listener on 127.0.0.1 for a Wine without AF_UNIX sockets. A client
+    /// must send the token in ZWIFT_BLE_TOKEN first.
+    #[arg(long)]
+    tcp_fd: Option<i32>,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let adapter = std::env::var("ZWIFT_BLE_ADAPTER").ok().filter(|name| !name.is_empty());
-    match zwift_bootstrap::ble::serve(&cli.socket, cli.parent, adapter.as_deref()) {
+    let debug = zwift_bootstrap::ble::debug_requested();
+    let tcp = match cli.tcp_fd {
+        None => None,
+        Some(fd) => {
+            let token = std::env::var(zwift_bootstrap::BLE_TOKEN_ENV).unwrap_or_default();
+            match zwift_bootstrap::ble::TcpFallback::from_fd(fd, token) {
+                Ok(tcp) => Some(tcp),
+                Err(e) => {
+                    eprintln!("ble-bridge: no TCP fallback: {e}");
+                    None
+                }
+            }
+        }
+    };
+    let options = zwift_bootstrap::ble::Options { adapter: adapter.as_deref(), debug, tcp };
+    match zwift_bootstrap::ble::serve(&cli.socket, cli.parent, options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ble-bridge: {e}");

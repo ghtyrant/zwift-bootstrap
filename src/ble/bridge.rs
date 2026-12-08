@@ -2,8 +2,9 @@
 //! socket and does what its requests ask with bluer.
 
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,8 +12,8 @@ use bluer::gatt::WriteOp;
 use bluer::gatt::remote::{Characteristic, CharacteristicWriteRequest};
 use bluer::{Adapter, AdapterEvent, AdapterProperty, Address, Device, DeviceEvent, DeviceProperty, Uuid};
 use futures_util::StreamExt;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -26,12 +27,118 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// connection interval (an HRM-Pro Plus asks for 240 ms) needs more than 10 s for that;
 /// the game itself gives up on a pair after about 50 s.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a TCP client has to send its token.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a running scan writes a debug summary.
+const SCAN_SUMMARY: Duration = Duration::from_secs(10);
+
+static DEBUG: AtomicBool = AtomicBool::new(false);
+
+fn debug_on() -> bool {
+    DEBUG.load(Ordering::Relaxed)
+}
+
+/// A `ble-bridge: debug` line on stderr with the local time, only with `debug`.
+fn debug(text: impl AsRef<str>) {
+    if !debug_on() {
+        return;
+    }
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers point to live, writable values of the right type.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_REALTIME, &mut now);
+        libc::localtime_r(&now.tv_sec, &mut tm);
+    }
+    let millis = now.tv_nsec / 1_000_000;
+    eprintln!(
+        "ble-bridge: debug {:02}:{:02}:{:02}.{millis:03} {}",
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        text.as_ref()
+    );
+}
+
+/// Short ids for base UUIDs ("180d"), else the full UUID.
+fn uuid_text(uuid: &Uuid) -> String {
+    let text = uuid.to_string();
+    match text.strip_prefix("0000").and_then(|rest| rest.strip_suffix("-0000-1000-8000-00805f9b34fb")) {
+        Some(short) => short.to_owned(),
+        None => text,
+    }
+}
+
+fn uuids_text<'a>(uuids: impl IntoIterator<Item = &'a Uuid>) -> String {
+    let mut texts: Vec<String> = uuids.into_iter().map(uuid_text).collect();
+    texts.sort();
+    if texts.is_empty() { "none".to_owned() } else { texts.join(",") }
+}
+
+/// How `serve` runs.
+#[derive(Default)]
+pub struct Options<'a> {
+    /// The name or the address of the adapter. Without it, the bridge uses hci0, or the first
+    /// adapter when there is no hci0.
+    pub adapter: Option<&'a str>,
+    /// Write what the bridge does and why on stderr.
+    pub debug: bool,
+    /// A second way in for a Wine that refuses AF_UNIX sockets.
+    pub tcp: Option<TcpFallback>,
+}
+
+/// A TCP listener on 127.0.0.1 and the token that a client must send as its first line,
+/// `hello<TAB>token`, before its requests. Other local users can reach the port, but they do
+/// not know the token.
+pub struct TcpFallback {
+    listener: std::net::TcpListener,
+    token: String,
+}
+
+impl TcpFallback {
+    /// `listener` must listen on a loopback address. `token` needs 16 characters or more.
+    pub fn new(listener: std::net::TcpListener, token: String) -> Result<Self, String> {
+        if token.len() < 16 || token.contains(['\t', '\n', '\r']) {
+            return Err("the token is missing or too short".into());
+        }
+        let address = listener.local_addr().map_err(|e| format!("not a TCP listener: {e}"))?;
+        if !address.ip().is_loopback() {
+            return Err(format!("{address} is not a loopback address"));
+        }
+        Ok(TcpFallback { listener, token })
+    }
+
+    /// The listener that `launch` passed down as file descriptor `fd`.
+    pub fn from_fd(fd: i32, token: String) -> Result<Self, String> {
+        // SAFETY: fcntl only reads the flags of `fd`. An fd that is not open gives -1.
+        if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+            return Err(format!("file descriptor {fd} is not open"));
+        }
+        // SAFETY: `fd` is open, nothing else in this process owns it, and `Self::new` checks
+        // that it is a TCP listener.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: as above; sets close-on-exec on our own fd.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        Self::new(std::net::TcpListener::from(owned), token)
+    }
+}
+
+/// Whether the first line of a TCP client carries the token.
+fn hello_matches(line: &str, token: &str) -> bool {
+    let Some(sent) = line.trim_end_matches(['\r', '\n']).strip_prefix("hello\t") else {
+        return false;
+    };
+    // Compare every byte, so the time does not tell how much of the token was right.
+    sent.len() == token.len() && sent.bytes().zip(token.bytes()).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+}
 
 /// Runs while process `parent` is this process's parent: `launch` passes its own PID,
-/// which Wine keeps after the exec, so the bridge ends with the game. `adapter` is the name
-/// or the address of the adapter. Without it, the bridge uses hci0, or the first adapter
-/// when there is no hci0.
-pub fn serve(socket: &Path, parent: u32, adapter: Option<&str>) -> Result<(), String> {
+/// which Wine keeps after the exec, so the bridge ends with the game. It serves one game at
+/// a time, on the AF_UNIX `socket` or on the TCP fallback in `options`.
+pub fn serve(socket: &Path, parent: u32, options: Options) -> Result<(), String> {
+    let Options { adapter, debug: debug_lines, tcp } = options;
+    DEBUG.store(debug_lines, Ordering::Relaxed);
+    debug(format!("debug on, version {}, parent {parent}, socket {}", env!("CARGO_PKG_VERSION"), socket.display()));
     let mgmt = match mgmt::open() {
         Ok(fd) => Some(fd),
         Err(e) => {
@@ -43,10 +150,12 @@ pub fn serve(socket: &Path, parent: u32, adapter: Option<&str>) -> Result<(), St
         eprintln!("ble-bridge: cannot drop capabilities: {e}");
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-    runtime.block_on(run(socket, parent, adapter, mgmt))
+    runtime.block_on(run(socket, parent, adapter, mgmt, tcp))
 }
 
-async fn run(socket: &Path, parent: u32, wanted: Option<&str>, mgmt: Option<OwnedFd>) -> Result<(), String> {
+async fn run(
+    socket: &Path, parent: u32, wanted: Option<&str>, mgmt: Option<OwnedFd>, tcp: Option<TcpFallback>,
+) -> Result<(), String> {
     if std::os::unix::process::parent_id() != parent {
         eprintln!("ble-bridge: process {parent} is no longer the parent of the helper, so the helper stops");
         return Ok(());
@@ -57,9 +166,22 @@ async fn run(socket: &Path, parent: u32, wanted: Option<&str>, mgmt: Option<Owne
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     eprintln!("ble-bridge: listening on {}", socket.display());
+    let tcp = match tcp {
+        None => None,
+        Some(TcpFallback { listener, token }) => {
+            let address = listener.local_addr().map_err(|e| e.to_string())?;
+            listener.set_nonblocking(true).map_err(|e| format!("TCP listener: {e}"))?;
+            let listener = TcpListener::from_std(listener).map_err(|e| format!("TCP listener: {e}"))?;
+            eprintln!("ble-bridge: listening on {address} for a Wine without AF_UNIX sockets");
+            Some((listener, token))
+        }
+    };
     let adapter = match find_adapter(wanted).await {
         Ok((adapter, address)) => {
             eprintln!("ble-bridge: using adapter {} ({address})", adapter.name());
+            if debug_on() {
+                debug_adapter(&adapter).await;
+            }
             Some(adapter)
         }
         Err(e) => {
@@ -87,11 +209,50 @@ async fn run(socket: &Path, parent: u32, wanted: Option<&str>, mgmt: Option<Owne
     });
     let mut gone = parent_gone.clone();
     loop {
+        let tcp_accept = async {
+            match &tcp {
+                Some((listener, _)) => listener.accept().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = gone.wait_for(|gone| *gone) => break,
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
-                serve_game(stream, adapter.clone(), mgmt.clone(), parent_gone.clone()).await;
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        debug(format!("accept on the socket: {e}"));
+                        continue;
+                    }
+                };
+                debug("the game connected on the AF_UNIX socket");
+                let (read, write) = stream.into_split();
+                serve_game(BufReader::new(read), write, adapter.clone(), mgmt.clone(), parent_gone.clone()).await;
+                debug("the game disconnected, or its process is gone");
+            }
+            accepted = tcp_accept => {
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        debug(format!("accept on the TCP port: {e}"));
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let (read, write) = stream.into_split();
+                let mut read = BufReader::new(read);
+                let mut hello = String::new();
+                let token = tcp.as_ref().map(|(_, token)| token.as_str()).unwrap_or_default();
+                match tokio::time::timeout(HELLO_TIMEOUT, read.read_line(&mut hello)).await {
+                    Ok(Ok(_)) if hello_matches(&hello, token) => {}
+                    _ => {
+                        eprintln!("ble-bridge: refused a TCP client from {peer} without the token");
+                        continue;
+                    }
+                }
+                debug(format!("the game connected on the TCP port, from {peer}"));
+                serve_game(read, write, adapter.clone(), mgmt.clone(), parent_gone.clone()).await;
+                debug("the game disconnected, or its process is gone");
             }
         }
     }
@@ -113,8 +274,42 @@ async fn find_adapter(wanted: Option<&str>) -> Result<(Adapter, Address), String
         Ok(found) => found.map_err(|e| e.to_string())?,
         Err(_) => return Err("BlueZ did not answer".into()),
     };
+    let listed: Vec<String> = adapters.iter().map(|(name, address)| format!("{name} ({address})")).collect();
+    debug(format!("BlueZ adapters: {}", if listed.is_empty() { "none".to_owned() } else { listed.join(", ") }));
     let (name, address) = choose_adapter(wanted, adapters)?;
     Ok((session.adapter(&name).map_err(|e| e.to_string())?, address))
+}
+
+/// The adapter properties that decide whether a scan can find anything.
+async fn debug_adapter(adapter: &Adapter) {
+    let show = |value: bluer::Result<bool>| match value {
+        Ok(value) => value.to_string(),
+        Err(e) => format!("unknown ({e})"),
+    };
+    debug(format!(
+        "adapter {}: powered {}, discovering {}, pairable {}, discoverable {}",
+        adapter.name(),
+        show(adapter.is_powered().await),
+        show(adapter.is_discovering().await),
+        show(adapter.is_pairable().await),
+        show(adapter.is_discoverable().await),
+    ));
+    let addresses = match adapter.device_addresses().await {
+        Ok(addresses) => addresses,
+        Err(e) => return debug(format!("adapter {}: device list: {e}", adapter.name())),
+    };
+    debug(format!("adapter {}: BlueZ knows {} devices", adapter.name(), addresses.len()));
+    for address in addresses {
+        let Ok(device) = adapter.device(address) else { continue };
+        let name = device.name().await.ok().flatten().unwrap_or_default();
+        let connected = device.is_connected().await.unwrap_or(false);
+        let paired = device.is_paired().await.unwrap_or(false);
+        let uuids = device.uuids().await.ok().flatten().unwrap_or_default();
+        debug(format!(
+            "  known device {address} {name:?}: connected {connected}, paired {paired}, services {}",
+            uuids_text(&uuids)
+        ));
+    }
 }
 
 fn choose_adapter(wanted: Option<&str>, mut adapters: Vec<(String, Address)>) -> Result<(String, Address), String> {
@@ -142,6 +337,9 @@ struct State {
     names: HashMap<Address, String>,
     links: HashMap<Address, Link>,
     scan_wanted: bool,
+    /// Debug only: the last verdict on each device, so a verdict is written once and again
+    /// only when it changes.
+    verdicts: HashMap<Address, String>,
 }
 
 struct Link {
@@ -172,13 +370,17 @@ struct Bridge {
 /// disconnected every device: BlueZ keeps a connection after the bridge ends, and a connected
 /// sensor does not advertise, so the next game could not find it.
 async fn serve_game(
-    stream: UnixStream, adapter: Option<Adapter>, mgmt: Arc<tokio::sync::Mutex<Option<Mgmt>>>,
-    mut parent_gone: watch::Receiver<bool>,
+    read: impl AsyncBufRead + Unpin, mut write: impl AsyncWrite + Unpin + Send + 'static, adapter: Option<Adapter>,
+    mgmt: Arc<tokio::sync::Mutex<Option<Mgmt>>>, mut parent_gone: watch::Receiver<bool>,
 ) {
-    let (read, mut write) = stream.into_split();
     let (events, mut queue) = unbounded_channel::<Event>();
     let writer = tokio::spawn(async move {
         while let Some(event) = queue.recv().await {
+            // Advertisements have their own debug line in `report`, and values come many times
+            // a second.
+            if debug_on() && !matches!(event, Event::Advertisement { .. } | Event::Value { .. }) {
+                debug(format!("to the game: {}", event.to_line().trim_end().replace('\t', " | ")));
+            }
             if write.write_all(event.to_line().as_bytes()).await.is_err() {
                 break;
             }
@@ -198,17 +400,24 @@ async fn serve_game(
     let bridge = Bridge { adapter, state: Arc::default(), events, mgmt, scan_runs: Arc::new(scan_runs) };
     let radio = tokio::spawn(bridge.clone().watch_radio());
     let scan = tokio::spawn(bridge.clone().scan(scan_wake));
-    let mut lines = BufReader::new(read).lines();
+    let mut lines = read.lines();
     loop {
         let line = tokio::select! {
             line = lines.next_line() => line,
             _ = parent_gone.wait_for(|gone| *gone) => break,
         };
-        let Ok(Some(line)) = line else {
-            break;
+        let line = match line {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) => {
+                debug(format!("read from the game: {e}"));
+                break;
+            }
         };
+        debug(format!("from the game: {}", line.replace('\t', " | ")));
         match parse_request(&line) {
             Ok(Request::Scan(specs)) => {
+                debug(format!("the game scans for services {}", uuids_text(specs.iter().map(|spec| &spec.uuid))));
                 let mut state = bridge.state.lock().unwrap();
                 state.request = specs;
                 state.scan_wanted = true;
@@ -239,8 +448,8 @@ async fn serve_game(
     writer.abort();
 }
 
-async fn drain(read: tokio::net::unix::OwnedReadHalf) {
-    let mut lines = BufReader::new(read).lines();
+async fn drain(read: impl AsyncBufRead + Unpin) {
+    let mut lines = read.lines();
     while let Ok(Some(_)) = lines.next_line().await {}
 }
 
@@ -262,6 +471,7 @@ impl Bridge {
         tokio::pin!(events);
         while let Some(event) = events.next().await {
             if let AdapterEvent::PropertyChanged(AdapterProperty::Powered(on)) = event {
+                debug(format!("adapter powered {on}"));
                 self.send(Event::Radio(on));
             }
         }
@@ -270,7 +480,15 @@ impl Bridge {
     /// A running scan slows down a connection: in a test, the service discovery of a KICKR
     /// took 10 s in place of 2 s. So the scan pauses while a device connects.
     fn sync_scan(&self, state: &State) {
-        self.scan_runs.send_replace(state.scan_wanted && state.links.values().all(|link| link.connected));
+        let connecting = state.links.values().filter(|link| !link.connected).count();
+        let run = state.scan_wanted && connecting == 0;
+        if self.scan_runs.send_replace(run) != run {
+            debug(format!(
+                "scan {} (the game wants a scan: {}, devices connecting: {connecting})",
+                if run { "on" } else { "off" },
+                state.scan_wanted
+            ));
+        }
     }
 
     /// Never aborted during a BlueZ call: an abort in StartDiscovery leaves the discovery
@@ -289,24 +507,41 @@ impl Bridge {
                 // advertisement: the watcher of the removed device gets no more events.
                 let mut watched = HashMap::new();
                 let mut watchers = JoinSet::new();
+                let mut summary = tokio::time::interval(SCAN_SUMMARY);
+                summary.tick().await;
+                let mut added = 0usize;
                 loop {
+                    // `Some(None)`: time for a debug summary. The summary runs outside the
+                    // select, which still holds a guard of `runs` in its body.
                     let event = tokio::select! {
-                        event = discovery.next() => event,
+                        event = discovery.next() => event.map(Some),
                         _ = runs.wait_for(|run| !*run) => None,
+                        _ = summary.tick(), if debug_on() => Some(None),
+                    };
+                    let event = match event {
+                        None => break,
+                        Some(None) => {
+                            self.debug_scan_summary(watched.len(), added).await;
+                            continue;
+                        }
+                        Some(Some(event)) => event,
                     };
                     match event {
-                        None => break,
-                        Some(AdapterEvent::DeviceAdded(address)) if !watched.contains_key(&address) => {
+                        AdapterEvent::DeviceAdded(address) if !watched.contains_key(&address) => {
+                            added += 1;
+                            debug(format!("BlueZ: device {address} added"));
                             watched.insert(address, watchers.spawn(self.clone().watch_advertisements(address)));
                         }
-                        Some(AdapterEvent::DeviceRemoved(address)) => {
+                        AdapterEvent::DeviceRemoved(address) => {
+                            debug(format!("BlueZ: device {address} removed"));
                             if let Some(watcher) = watched.remove(&address) {
                                 watcher.abort();
                             }
                         }
-                        Some(_) => {}
+                        _ => {}
                     }
                 }
+                debug(format!("discovery ended, BlueZ added {added} devices during it"));
             }
             // BlueZ can end a discovery that the game still wants, for example when the adapter
             // turns off.
@@ -324,12 +559,55 @@ impl Bridge {
             self.log(format!("Bluetooth helper: discovery filter: {e}"));
         }
         match self.adapter.discover_devices_with_changes().await {
-            Ok(discovery) => Some(discovery),
+            Ok(discovery) => {
+                if debug_on() {
+                    debug("discovery started");
+                    debug_adapter(&self.adapter).await;
+                }
+                Some(discovery)
+            }
             Err(e) => {
                 self.log(format!("Bluetooth helper: cannot scan: {e}"));
                 None
             }
         }
+    }
+
+    /// Debug only: whether the scan runs and what BlueZ has seen, so a silent scan shows.
+    async fn debug_scan_summary(&self, watched: usize, added: usize) {
+        let discovering = match self.adapter.is_discovering().await {
+            Ok(on) => on.to_string(),
+            Err(e) => format!("unknown ({e})"),
+        };
+        let (reported, wanted) = {
+            let state = self.state.lock().unwrap();
+            let reported = state.verdicts.values().filter(|verdict| verdict.starts_with("reported")).count();
+            (reported, state.request.len())
+        };
+        debug(format!(
+            "scan running: BlueZ discovering {discovering}, devices watched {watched}, added {added}, \
+             reported to the game {reported}, requested services {wanted}"
+        ));
+    }
+
+    /// Debug only: why `report` passed a device on or not. Written when the verdict, the name
+    /// or the services change, not on every advertisement.
+    async fn debug_verdict(&self, device: &Device, verdict: &str) {
+        if !debug_on() {
+            return;
+        }
+        let address = device.address();
+        let name = device.name().await.ok().flatten();
+        let rssi = device.rssi().await.ok().flatten();
+        let uuids = device.uuids().await.ok().flatten().unwrap_or_default();
+        let manufacturer: Vec<u16> =
+            device.manufacturer_data().await.ok().flatten().unwrap_or_default().into_keys().collect();
+        let key = format!("{verdict}: name {name:?}, services {}, manufacturer {manufacturer:04x?}", uuids_text(&uuids));
+        if self.state.lock().unwrap().verdicts.insert(address, key.clone()).as_ref() == Some(&key) {
+            return;
+        }
+        let rssi = rssi.map_or_else(|| "none".to_owned(), |rssi| rssi.to_string());
+        debug(format!("device {address}, RSSI {rssi}, {key}"));
     }
 
     /// Reports the device now and again on every advertisement BlueZ passes on.
@@ -362,13 +640,14 @@ impl Bridge {
         let address = device.address();
         // No RSSI: BlueZ knows the device from its cache, but it did not advertise now.
         let Ok(Some(rssi)) = device.rssi().await else {
-            return;
+            return self.debug_verdict(device, "skipped, no RSSI (known to BlueZ, but not advertising now)").await;
         };
+        let cached = self.state.lock().unwrap().names.get(&address).cloned();
         let name = match device.name().await.ok().flatten() {
             Some(name) if !name.is_empty() => name,
-            _ => match self.state.lock().unwrap().names.get(&address) {
-                Some(name) => name.clone(),
-                None => return,
+            _ => match cached {
+                Some(name) => name,
+                None => return self.debug_verdict(device, "skipped, no name (yet)").await,
             },
         };
         let uuids = device.uuids().await.ok().flatten().unwrap_or_default();
@@ -379,16 +658,18 @@ impl Bridge {
         let (services, first) = {
             let mut state = self.state.lock().unwrap();
             let first = state.names.insert(address, name.clone()).is_none();
-            if state.links.contains_key(&address) {
-                return;
-            }
-            let services: Vec<usize> =
-                state.request.iter().enumerate().filter(|(_, s)| uuids.contains(&s.uuid)).map(|(i, _)| i).collect();
+            let services: Option<Vec<usize>> = (!state.links.contains_key(&address)).then(|| {
+                state.request.iter().enumerate().filter(|(_, s)| uuids.contains(&s.uuid)).map(|(i, _)| i).collect()
+            });
             (services, first)
         };
+        let Some(services) = services else {
+            return self.debug_verdict(device, "skipped, the game paired it").await;
+        };
         if services.is_empty() {
-            return;
+            return self.debug_verdict(device, "skipped, advertises none of the requested services").await;
         }
+        self.debug_verdict(device, &format!("reported to the game as {name:?} for request entries {services:?}")).await;
         if first {
             self.log(format!("Bluetooth helper: found {name}"));
         }
@@ -447,6 +728,7 @@ impl Bridge {
             .await
             .map_err(|_| "timeout".to_owned())?
             .map_err(|e| e.to_string())?;
+        debug(format!("{name}: link connected, waiting for the service discovery"));
         let resolved = async {
             while !device.is_services_resolved().await.unwrap_or(false) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -456,6 +738,13 @@ impl Bridge {
 
         let request = self.state.lock().unwrap().request.clone();
         let services = device.services().await.map_err(|e| e.to_string())?;
+        if debug_on() {
+            let mut uuids = Vec::new();
+            for service in &services {
+                uuids.extend(service.uuid().await.ok());
+            }
+            debug(format!("{name}: services resolved: {}", uuids_text(&uuids)));
+        }
         let mut matched = Vec::new();
         let mut chars = Vec::new();
         let mut tasks = Vec::new();
@@ -508,6 +797,7 @@ impl Bridge {
                     reads.push((spec.uuid, *want, ch.clone()));
                 }
             }
+            debug(format!("{name}: request entry {i} ({}) matched characteristics {found:?}", uuid_text(&spec.uuid)));
             matched.push((i, found));
         }
         {
@@ -612,7 +902,32 @@ impl Bridge {
 mod tests {
     use bluer::Address;
 
-    use super::choose_adapter;
+    use super::{TcpFallback, choose_adapter, hello_matches};
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn only_the_exact_token_says_hello() {
+        assert!(hello_matches(&format!("hello\t{TOKEN}\n"), TOKEN));
+        assert!(hello_matches(&format!("hello\t{TOKEN}\r\n"), TOKEN));
+        assert!(!hello_matches(&format!("hello\t{}\n", &TOKEN[1..]), TOKEN), "shorter");
+        assert!(!hello_matches(&format!("hello\t{TOKEN}0\n"), TOKEN), "longer");
+        assert!(!hello_matches(&format!("hello\t{}\n", TOKEN.replace('0', "1")), TOKEN), "other");
+        assert!(!hello_matches(&format!("scan\t{TOKEN}\n"), TOKEN), "not a hello");
+        assert!(!hello_matches("", TOKEN), "nothing");
+    }
+
+    #[test]
+    fn a_tcp_fallback_needs_a_loopback_listener_and_a_long_token() {
+        let loopback = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(TcpFallback::new(loopback(), TOKEN.into()).is_ok());
+        assert!(TcpFallback::new(loopback(), "short".into()).is_err());
+        assert!(TcpFallback::new(loopback(), format!("{TOKEN}\t")).is_err());
+        if let Ok(any) = std::net::TcpListener::bind("0.0.0.0:0") {
+            assert!(TcpFallback::new(any, TOKEN.into()).is_err());
+        }
+        assert!(TcpFallback::from_fd(987_654, TOKEN.into()).is_err(), "not open");
+    }
 
     const HCI0: &str = "00:1A:7D:DA:71:12";
     const HCI1: &str = "00:1A:7D:DA:71:13";

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use zwift_bootstrap::{
-    Bootstrapper, Config, D3D_CONFIG_ENV, Error, Event, GraphicsSetting, Login, LoginChoice, LoginConfig,
+    BLE_TOKEN_ENV, BleEndpoint, BleTcp, Bootstrapper, Config, D3D_CONFIG_ENV, Error, Event, GraphicsSetting, Login, LoginChoice, LoginConfig,
     LogoutOutcome, Phase, ProblemKind, Status, SyncMode, SyncOutcome, Tally, Wine,
 };
 
@@ -166,9 +166,9 @@ fn run(command: Command, progress: &mut Progress) -> Result<ExitCode, Error> {
             };
             let bootstrapper = open(&common, FIXED_JOBS)?;
             let login = login(&account)?;
-            let ble_socket = start_ble_bridge();
+            let ble = start_ble_bridge();
             let on_event = &mut |event| progress.on_event(event);
-            match bootstrapper.launch(&wine, ble_socket.as_deref(), &login, &extra, on_event)? {}
+            match bootstrapper.launch(&wine, ble.as_ref(), &login, &extra, on_event)? {}
         }
         Command::Login(account) => {
             let choice = login(&account)?.log_in(&mut |event| progress.on_event(event));
@@ -212,7 +212,29 @@ fn login(account: &Account) -> Result<Login, Error> {
     })
 }
 
-fn start_ble_bridge() -> Option<PathBuf> {
+/// Some Wine builds refuse AF_UNIX sockets in the game. So the helper also gets a TCP
+/// listener on 127.0.0.1 and a token: the game sends the token first, and other local users
+/// cannot use the port. The listener goes to the helper as an inherited file descriptor, so
+/// the port is known before the game starts.
+fn ble_tcp_listener() -> Option<(std::net::TcpListener, String)> {
+    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("warning: no TCP port for the Bluetooth LE bridge ({e}), so only AF_UNIX sockets work");
+            return None;
+        }
+    };
+    let mut bytes = [0u8; 16];
+    let random = std::fs::File::open("/dev/urandom").and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes));
+    if let Err(e) = random {
+        eprintln!("warning: no token for the Bluetooth LE bridge ({e}), so only AF_UNIX sockets work");
+        return None;
+    }
+    let token = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Some((listener, token))
+}
+
+fn start_ble_bridge() -> Option<BleEndpoint> {
     let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) else {
         eprintln!("warning: XDG_RUNTIME_DIR is not set, so Bluetooth LE sensors are off");
         return None;
@@ -225,13 +247,37 @@ fn start_ble_bridge() -> Option<PathBuf> {
             return None;
         }
     };
-    let started = std::process::Command::new(&helper)
-        .arg(&socket)
-        .arg(format!("--parent={}", std::process::id()))
-        .stdin(std::process::Stdio::null())
-        .spawn();
+    if zwift_bootstrap::ble::debug_requested() {
+        eprintln!(
+            "ble debug: {} is on. The helper writes `ble-bridge: debug` lines here, the game DLL writes {}",
+            zwift_bootstrap::ble::DEBUG_ENV,
+            socket.with_file_name(zwift_bootstrap::ble::DLL_LOG).display()
+        );
+    }
+    let tcp = ble_tcp_listener();
+    let mut command = std::process::Command::new(&helper);
+    command.arg(&socket).arg(format!("--parent={}", std::process::id())).stdin(std::process::Stdio::null());
+    if let Some((listener, token)) = &tcp {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let fd = listener.as_raw_fd();
+        command.arg(format!("--tcp-fd={fd}")).env(BLE_TOKEN_ENV, token);
+        // SAFETY: fcntl is async-signal-safe, and the closure touches nothing else. The fd
+        // stays close-on-exec in this process, so Wine does not get it.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let started = command.spawn();
+    // The helper has its own copy; this one closes here.
+    let tcp = tcp.and_then(|(listener, token)| Some(BleTcp { port: listener.local_addr().ok()?.port(), token }));
     match started {
-        Ok(_) => Some(socket),
+        Ok(_) => Some(BleEndpoint { socket, tcp }),
         Err(e) => {
             eprintln!("warning: cannot start {} ({e}), so Bluetooth LE sensors are off", helper.display());
             None

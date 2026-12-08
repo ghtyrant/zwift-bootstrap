@@ -242,6 +242,8 @@ Wine cannot run the Bluetooth LE library of the game (`BleWin10Lib.dll`). So `la
 
 The helper listens on `$XDG_RUNTIME_DIR/zwift-bootstrap-ble.sock`. If `XDG_RUNTIME_DIR` is not set, or `zwift-bootstrap-ble` is not next to `zwift-bootstrap`, the game starts without Bluetooth LE, and `launch` writes one warning line. The helper writes its own lines on the stderr of `launch`, and each line starts with `ble-bridge:`. When the helper is ready, it writes `ble-bridge: listening on` and the socket path.
 
+Some Wine builds have no AF_UNIX sockets, for example Wine 11.23 on Arch Linux. In such a Wine, the DLL cannot open the socket. So the helper also listens on a TCP port on 127.0.0.1, and writes `ble-bridge: listening on 127.0.0.1:<port> for a Wine without AF_UNIX sockets`. `launch` selects a free port and a random token at each start, and gives both to the game in `ZWIFT_BLE_TCP` and `ZWIFT_BLE_TOKEN`. The DLL first tries the socket. When Wine refuses AF_UNIX sockets, the DLL connects to the port and sends the token. The helper closes each connection without the correct token, so other users of the computer cannot use the port. The game log then has the lines `This Wine has no AF_UNIX sockets` and `Using the TCP port <port> on 127.0.0.1 for the Bluetooth helper`.
+
 The helper uses the Bluetooth adapter hci0. When there is no hci0, it uses the first adapter. To use a different adapter, for example a USB dongle next to a built-in adapter, set `ZWIFT_BLE_ADAPTER` to the name or to the Bluetooth address of the adapter:
 
 ```sh
@@ -250,6 +252,16 @@ ZWIFT_BLE_ADAPTER=00:1A:7D:DA:71:13 zwift-bootstrap launch
 ```
 
 For a USB dongle, use the address. The kernel can give the dongle a different name (hci number) after a reboot, but the address does not change. Upper case and lower case letters in the address are the same. `bluetoothctl list` shows the addresses of the adapters, and `ls /sys/class/bluetooth` shows the names. The helper writes `ble-bridge: using adapter`, the name and the address of the adapter that it uses, for example `ble-bridge: using adapter hci1 (00:1A:7D:DA:71:13)`. When the adapter is not there, the helper writes `ble-bridge: no Bluetooth adapter` and the name and the address of each adapter that is there, and it tells the game that Bluetooth is off.
+
+### Debug log
+
+When the game finds no sensor, set `ZWIFT_BLE_DEBUG=1`:
+
+```sh
+ZWIFT_BLE_DEBUG=1 zwift-bootstrap launch
+```
+
+Then the helper writes `ble-bridge: debug` lines with the time on the stderr of `launch`: the state of the adapter, each request of the game, each event to the game, when the scan starts and stops, and for each device that BlueZ reports, if the helper sent it to the game or why not. A device must advertise a name and one of the services that the game asks for. While the scan runs, the helper writes a summary every 10 seconds. The DLL in the game writes its own debug log to `$XDG_RUNTIME_DIR/zwift-bootstrap-ble-dll.log`: each call of the game, the connection to the helper with the Windows socket errors, and the events that it gives to the game. `launch` writes the path of this file on stderr. The DLL appends to the file, so delete the file before a new test.
 
 ### The CAP_NET_ADMIN capability
 
